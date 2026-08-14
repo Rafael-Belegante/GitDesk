@@ -1,50 +1,60 @@
 # GitDesk
 
-Uma interface gráfica simples para os comandos do Git que você usa no dia a dia.
-A ideia é não precisar decorar `add`, `commit`, `push` e afins: você escolhe a
-pasta, marca os arquivos e clica.
+Uma janela para rodar os comandos do Git que aparecem todo dia sem ter que
+decorar cada um. Você escolhe a pasta, marca os arquivos e clica. Todo comando
+executado fica visível na área de saída, então serve também pra ir pegando o
+jeito do Git.
 
-Feito com Python e Tkinter, sem dependências externas.
+Escrito em Python com Tkinter, só com a biblioteca padrão.
 
-## O que dá pra fazer
+## Recursos
 
-- Escolher a pasta do projeto ou clonar um repositório a partir do link
-- Configurar o remoto (`origin`)
-- Iniciar um repositório (`git init`)
-- Ver os arquivos alterados com a situação de cada um (novo, modificado, removido...)
-- Marcar arquivos específicos ou adicionar tudo de uma vez
+- Escolher a pasta do projeto ou clonar a partir de um link
+- Scripts `start.bat` (Windows) e `start.sh` (Linux/macOS) para abrir com duplo clique
+- `git init` e configuração do remoto (`origin`)
+- Lista de arquivos alterados mostrando a situação de cada um
+- Adicionar arquivos específicos ou tudo de uma vez
 - Criar e trocar de branch
-- Fazer commit, push e pull
-- Ver o histórico recente
-
-Cada comando executado aparece na área de saída, então dá pra ir aprendendo o
-Git enquanto usa.
+- Commit, push, pull e histórico
+- Configurar nome e e-mail globais e trocar quando quiser
+- Salvar o token do GitHub para não digitar senha a cada push
+- Gerar `.gitignore` a partir de presets (Python, Java, Android, Node, C/C++ e sistema/editores)
 
 ## Requisitos
 
-- [Git](https://git-scm.com) instalado e no PATH
+- [Git](https://git-scm.com)
 - Python 3.8 ou superior com Tkinter
 
-O Tkinter já vem junto no instalador oficial do Python no Windows e no macOS.
-No Linux, instale com o gerenciador de pacotes da distribuição, por exemplo:
+No Windows e no macOS o Tkinter já vem no instalador do python.org. No Linux,
+instale pelo gerenciador da distribuição:
 
 ```
 sudo apt install python3-tk
 ```
 
-## Como rodar
+## Rodando
 
 ```
-start.bat
+python gitdesk.py
 ```
 
-## Uso rápido
+No Windows dá para usar o `start.bat` e no Linux/macOS o `start.sh` (`./start.sh`)
+para abrir sem digitar o comando.
 
-1. Clique em **Escolher** e selecione a pasta do projeto.
+## Primeiros passos
+
+1. **Escolher** e selecione a pasta do projeto.
 2. Se ainda não for um repositório, clique em **Inicializar (init)**.
-3. Cole o link do repositório em **Remoto** e clique em **Salvar remoto**.
-4. Marque os arquivos na lista (ou use **Adicionar tudo**).
-5. Escreva a mensagem do commit e clique em **Commit** ou **Commit + Push**.
+3. Cole o link do repositório no campo **Remoto** e clique em **Salvar remoto**.
+4. Marque os arquivos na lista ou use **+ Tudo**.
+5. Escreva a mensagem e clique em **Commit** ou **Commit + Push**.
+
+## Identidade e token
+
+Em **Configurações** você define o nome e o e-mail que assinam os commits e pode
+guardar um token do GitHub. Gere o token em `github.com/settings/tokens` com o
+escopo `repo` e cole no campo Token. O Git passa a lembrar da credencial e não
+pede mais senha nos envios.
 
 ## Licença
 
