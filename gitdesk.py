@@ -609,7 +609,7 @@ class App(tk.Tk):
             after(code)
         return code
 
-    def run_git_async(self, args, on_success=None):
+    def run_git_async(self, args, on_success=None, perm_hint=False):
         self.log("$ git " + " ".join(args), "cmd")
 
         def worker():
@@ -619,6 +619,12 @@ class App(tk.Tk):
                 self.msg_queue.put(("ok", on_success or "Concluído."))
             else:
                 self.msg_queue.put(("err", err or "Falhou."))
+                low = (err or "").lower()
+                if perm_hint and ("403" in low or "denied" in low or "permission" in low):
+                    self.msg_queue.put(("info",
+                        "Sem permissão de escrita. Verifique o token em Configurações: "
+                        "clássico precisa do escopo 'repo'; fine-grained precisa de "
+                        "Contents = Read and write no repositório."))
             self.msg_queue.put(("refresh", None))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -777,11 +783,14 @@ class App(tk.Tk):
                     self.run_git(["add", "."], on_success="Tudo adicionado.")
                 else:
                     return
-            else:
-                self.log("Nada para commitar — o repositório já está atualizado.", "info")
-                return
             if not self.git.has_staged():
-                self.log("Nada para commitar.", "info")
+                # Nada novo para commitar. Ainda assim, se pediram push,
+                # envia os commits que já existem e ainda não foram enviados.
+                if then_push:
+                    self.log("Nada novo para commitar; enviando commits pendentes.", "info")
+                    self.push()
+                else:
+                    self.log("Nada para commitar — o repositório já está atualizado.", "info")
                 return
 
         msg = self.msg_var.get().strip()
@@ -805,7 +814,8 @@ class App(tk.Tk):
         if branch == "(nenhuma)":
             self.log("Faça um commit antes do primeiro push.", "err")
             return
-        self.run_git_async(["push", "-u", "origin", branch], on_success="Enviado para o remoto.")
+        self.run_git_async(["push", "-u", "origin", branch],
+                           on_success="Enviado para o remoto.", perm_hint=True)
 
     def pull(self):
         if not self._need_repo():
@@ -1014,9 +1024,14 @@ class SettingsDialog(tk.Toplevel):
 
         ttk.Label(self, text="Autenticação do GitHub",
                   style="Title.TLabel").pack(anchor="w", pady=(0, 8), **pad)
-        ttk.Label(self, text="Use um token pessoal (Personal Access Token) com escopo 'repo'. "
-                             "Ele é salvo pelo Git para não pedir senha a cada push.",
+        ttk.Label(self, text="Cole um token pessoal (Personal Access Token). Ele é salvo pelo Git "
+                             "para não pedir senha nos envios.",
                   style="Muted.TLabel", wraplength=360).pack(anchor="w", **pad)
+        ttk.Label(self, text="Token clássico: marque o escopo repo (acesso completo aos repositórios).",
+                  style="Muted.TLabel", wraplength=360).pack(anchor="w", pady=(6, 0), **pad)
+        ttk.Label(self, text="Token fine-grained: em Repository access selecione o repositório e, em "
+                             "Permissions, defina Contents como Read and write (Metadata já vem incluído).",
+                  style="Muted.TLabel", wraplength=360).pack(anchor="w", pady=(2, 0), **pad)
         ttk.Button(self, text="Abrir github.com/settings/tokens", style="Blue.TButton",
                    command=lambda: webbrowser.open("https://github.com/settings/tokens")).pack(
             anchor="w", pady=(8, 0), **pad)
