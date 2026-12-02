@@ -46,8 +46,32 @@ STATUS_LABELS = {
 }
 
 
+CONFLICT_CODES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+
+
 def describe_status(code):
-    return STATUS_LABELS.get(code, ("Alterado", COLORS["muted"]))
+    # X = área de preparação (index), Y = pasta de trabalho.
+    if code in STATUS_LABELS:
+        return STATUS_LABELS[code]
+    if code in CONFLICT_CODES:
+        return STATUS_LABELS["UU"]
+    x, y = (code + "  ")[:2]
+    if "D" in (x, y):
+        return STATUS_LABELS[" D"]
+    if x == "R":
+        return STATUS_LABELS["R "]
+    if x == "A":
+        return STATUS_LABELS["A "]
+    if y in ("M", "T") or x in ("M", "T"):
+        return STATUS_LABELS[" M"]
+    return ("Alterado", COLORS["muted"])
+
+
+def needs_add(code):
+    # Só faz sentido rodar "git add" se houver algo na pasta de trabalho que
+    # ainda não foi preparado. Um arquivo já removido do index (D ) faria o
+    # "git add" falhar para o lote inteiro.
+    return code == "??" or code[1:2] not in (" ", "")
 
 
 GITIGNORE_PRESETS = {
@@ -249,49 +273,80 @@ $RECYCLE.BIN/
 """,
 }
 
+def _subprocess_options():
+    # O Git nunca deve pedir usuário/senha no terminal: o programa não tem
+    # como responder e a operação ficaria travada. Sem terminal, o Git falha
+    # com uma mensagem clara (o gerenciador de credenciais gráfico continua
+    # funcionando). No Windows, evita abrir uma janela de console por comando.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    opts = {"env": env, "stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        opts["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return opts
+
+
+SUBPROCESS_OPTS = _subprocess_options()
+
+NO_BRANCH = "(nenhuma)"
+
+
+def repo_name_from_url(url):
+    # https://github.com/u/projeto.git, git@github.com:u/projeto.git, C:\x\projeto
+    name = url.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    return name
+
+
+def auth_hint(err):
+    low = (err or "").lower()
+    if "terminal prompts disabled" in low or "could not read username" in low \
+            or "authentication failed" in low:
+        return ("O Git precisa de login para acessar o remoto. Salve seu usuário e um "
+                "token do GitHub em Configurações e tente de novo.")
+    if "403" in low or "denied" in low or "permission" in low:
+        return ("Sem permissão de escrita. Verifique o token em Configurações: "
+                "clássico precisa do escopo 'repo'; fine-grained precisa de "
+                "Contents = Read and write no repositório.")
+    return None
+
+
 class Git:
     def __init__(self):
         self.cwd = None
 
-    def run(self, args):
+    def run(self, args, strip=True, cwd=None):
+        cwd = cwd or self.cwd
+        if cwd and not os.path.isdir(cwd):
+            return 1, "", "Pasta não encontrada: " + cwd
         try:
             proc = subprocess.run(
                 ["git"] + args,
-                cwd=self.cwd,
+                cwd=cwd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **SUBPROCESS_OPTS,
             )
-            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
         except FileNotFoundError:
             return 127, "", "Git não encontrado no sistema."
         except Exception as exc:
             return 1, "", str(exc)
+        if strip:
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        return proc.returncode, proc.stdout, proc.stderr
 
     def run_raw(self, args):
         # Sem .strip(), para não afetar saídas terminadas em NUL.
-        try:
-            proc = subprocess.run(
-                ["git"] + args,
-                cwd=self.cwd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            return proc.returncode, proc.stdout, proc.stderr
-        except FileNotFoundError:
-            return 127, "", "Git não encontrado no sistema."
-        except Exception as exc:
-            return 1, "", str(exc)
+        return self.run(args, strip=False)
 
     @staticmethod
     def installed():
         try:
-            subprocess.run(["git", "--version"], capture_output=True)
+            subprocess.run(["git", "--version"], capture_output=True, **SUBPROCESS_OPTS)
             return True
-        except FileNotFoundError:
+        except OSError:
             return False
 
     def is_repo(self):
@@ -299,6 +354,19 @@ class Git:
             return False
         code, out, _ = self.run(["rev-parse", "--is-inside-work-tree"])
         return code == 0 and out == "true"
+
+    def toplevel(self):
+        # Raiz do repositório. Os caminhos do "git status" são relativos a ela,
+        # então os comandos precisam rodar lá e não numa subpasta.
+        code, out, _ = self.run(["rev-parse", "--show-toplevel"])
+        return os.path.normpath(out) if code == 0 and out else None
+
+    def has_commits(self):
+        return self.run(["rev-parse", "--verify", "-q", "HEAD"])[0] == 0
+
+    def upstream(self):
+        code, out, _ = self.run(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        return out if code == 0 else ""
 
     def changes(self):
         # Cada registro do formato -z é "XY caminho" terminado por NUL.
@@ -329,7 +397,7 @@ class Git:
 
     def current_branch(self):
         code, out, _ = self.run(["branch", "--show-current"])
-        return out if code == 0 and out else "(nenhuma)"
+        return out if code == 0 and out else NO_BRANCH
 
     def branches(self):
         code, out, _ = self.run(["branch", "--format=%(refname:short)"])
@@ -360,14 +428,22 @@ class Git:
         return code == 0 and bool(out.strip())
 
     def store_credential(self, username, token, host="github.com"):
+        # Quebras de linha mudariam o significado do protocolo de credenciais.
+        if any(c in s for s in (username, token) for c in "\r\n\0"):
+            return False, "Usuário ou token contém caracteres inválidos."
+        note = ""
         if not self.has_credential_helper():
-            self.set_global("credential.helper", "store")
+            if not self.set_global("credential.helper", "store"):
+                return False, "Não foi possível configurar o credential.helper."
+            note = " (em texto puro no arquivo ~/.git-credentials)"
         data = f"protocol=https\nhost={host}\nusername={username}\npassword={token}\n\n"
+        opts = dict(SUBPROCESS_OPTS)
+        opts.pop("stdin", None)
         try:
             proc = subprocess.run(["git", "credential", "approve"], input=data,
-                                  text=True, capture_output=True)
+                                  text=True, encoding="utf-8", capture_output=True, **opts)
             if proc.returncode == 0:
-                return True, f"Credencial de {host} salva."
+                return True, f"Credencial de {host} salva{note}."
             return False, (proc.stderr.strip() or "Não foi possível salvar a credencial.")
         except Exception as exc:
             return False, str(exc)
@@ -379,8 +455,8 @@ class App(tk.Tk):
         self.git = Git()
         self.checked = {}
         self.change_list = []
-        self.check_labels = {}
         self.msg_queue = queue.Queue()
+        self.busy = None  # descrição da operação de rede em andamento
 
         self.title("GitDesk")
         self.geometry("1080x720")
@@ -390,7 +466,15 @@ class App(tk.Tk):
         self._init_style()
         self._build_layout()
         self._check_git()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(80, self._drain_queue)
+
+    def _on_close(self):
+        if self.busy and not messagebox.askyesno(
+                "Operação em andamento",
+                f"Ainda está rodando: {self.busy}.\n\nFechar mesmo assim?"):
+            return
+        self.destroy()
 
     def _init_style(self):
         style = ttk.Style()
@@ -410,6 +494,16 @@ class App(tk.Tk):
 
         style.configure("TCombobox", fieldbackground=COLORS["field"], background=COLORS["gray"],
                         foreground=COLORS["text"], arrowcolor=COLORS["text"], padding=5)
+        # O combobox "readonly" ficava cinza-claro com texto ilegível no tema escuro.
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", COLORS["field"])],
+                  foreground=[("readonly", COLORS["text"])],
+                  selectbackground=[("readonly", COLORS["field"])],
+                  selectforeground=[("readonly", COLORS["text"])],
+                  background=[("readonly", COLORS["gray"])])
+        self.option_add("*TCombobox*Listbox.background", COLORS["panel"])
+        self.option_add("*TCombobox*Listbox.foreground", COLORS["text"])
+        self.option_add("*TCombobox*Listbox.selectBackground", COLORS["blue"])
 
         def button_variant(name, base, hover):
             style.configure(name, background=base, foreground="white", font=FONT_BOLD,
@@ -423,6 +517,14 @@ class App(tk.Tk):
         button_variant("Red.TButton", COLORS["red"], COLORS["red_hi"])
 
         style.configure("TSeparator", background=COLORS["border"])
+
+        style.configure("Files.Treeview", background=COLORS["field"], fieldbackground=COLORS["field"],
+                        foreground=COLORS["text"], font=FONT_UI, rowheight=26, borderwidth=0)
+        style.map("Files.Treeview", background=[("selected", COLORS["gray_hi"])],
+                  foreground=[("selected", COLORS["text"])])
+        style.configure("Files.Treeview.Heading", background=COLORS["gray"], foreground=COLORS["muted"],
+                        font=FONT_BOLD, relief="flat", borderwidth=0)
+        style.map("Files.Treeview.Heading", background=[("active", COLORS["gray"])])
 
     def _build_layout(self):
         # Só a lista de arquivos cresce; as demais linhas têm altura fixa.
@@ -495,32 +597,32 @@ class App(tk.Tk):
 
         body = ttk.Frame(self, style="Panel.TFrame")
         body.grid(row=row + 1, column=0, sticky="nsew", padx=12, pady=(0, 8))
-        body.rowconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
 
-        # Cabeçalho das colunas
-        head = tk.Frame(body, bg=COLORS["gray"])
-        head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=(14, 14))
-        tk.Label(head, text="Situação", bg=COLORS["gray"], fg=COLORS["muted"],
-                 font=FONT_BOLD, anchor="w", width=16, padx=44).pack(side="left")
-        tk.Label(head, text="Arquivo", bg=COLORS["gray"], fg=COLORS["muted"],
-                 font=FONT_BOLD, anchor="w").pack(side="left")
+        # Lista de arquivos. O Treeview desenha milhares de linhas sem travar
+        # (um widget por linha levava ~7 s para 2000 arquivos) e já trata a
+        # roda do mouse e o teclado.
+        self.tree = ttk.Treeview(body, columns=("check", "status", "path"), show="headings",
+                                 selectmode="browse", style="Files.Treeview")
+        self.tree.heading("check", text="")
+        self.tree.heading("status", text="Situação", anchor="w")
+        self.tree.heading("path", text="Arquivo", anchor="w")
+        self.tree.column("check", width=40, minwidth=40, stretch=False, anchor="center")
+        self.tree.column("status", width=130, minwidth=100, stretch=False, anchor="w")
+        self.tree.column("path", width=400, anchor="w")
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=(14, 0), pady=(0, 14))
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns", padx=(0, 14), pady=(0, 14))
+        self.tree.configure(yscrollcommand=scroll.set)
 
-        # Lista rolável de arquivos
-        self.list_canvas = tk.Canvas(body, bg=COLORS["field"], highlightthickness=0, bd=0)
-        self.list_canvas.grid(row=1, column=0, sticky="nsew", padx=(14, 0), pady=(0, 14))
-        scroll = ttk.Scrollbar(body, orient="vertical", command=self.list_canvas.yview)
-        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 14), pady=(0, 14))
-        self.list_canvas.configure(yscrollcommand=scroll.set)
-
-        self.list_inner = tk.Frame(self.list_canvas, bg=COLORS["field"])
-        self.list_window = self.list_canvas.create_window((0, 0), window=self.list_inner, anchor="nw")
-        self.list_inner.bind("<Configure>",
-                             lambda e: self.list_canvas.configure(scrollregion=self.list_canvas.bbox("all")))
-        self.list_canvas.bind("<Configure>",
-                              lambda e: self.list_canvas.itemconfigure(self.list_window, width=e.width))
-        self.list_canvas.bind("<Enter>", lambda e: self._bind_wheel())
-        self.list_canvas.bind("<Leave>", lambda e: self._unbind_wheel())
+        for code_color in {color for _, color in STATUS_LABELS.values()} | {COLORS["muted"]}:
+            self.tree.tag_configure(code_color, foreground=code_color)
+        self.tree.tag_configure("empty", foreground=COLORS["muted"])
+        # Clicar em qualquer parte da linha (ou Espaço) marca/desmarca.
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<space>", lambda e: self._toggle(self.tree.focus()))
+        self._rendered = None
 
     # Ações: adicionar, commit e sincronizar
     def _build_actions(self, row):
@@ -583,9 +685,15 @@ class App(tk.Tk):
         self.console.configure(state="disabled")
         self.log("Escolha uma pasta para começar.", "info")
 
+    MAX_CONSOLE_LINES = 2000
+
     def log(self, text, tag="info"):
         self.console.configure(state="normal")
         self.console.insert("end", text + "\n", tag)
+        # Mantém só as últimas linhas para a saída não crescer sem limite.
+        extra = int(self.console.index("end-1c").split(".")[0]) - self.MAX_CONSOLE_LINES
+        if extra > 0:
+            self.console.delete("1.0", f"{extra + 1}.0")
         self.console.see("end")
         self.console.configure(state="disabled")
 
@@ -609,23 +717,26 @@ class App(tk.Tk):
             after(code)
         return code
 
-    def run_git_async(self, args, on_success=None, perm_hint=False):
+    def run_git_async(self, args, on_success=None, perm_hint=False, cwd=None, on_done=None):
+        # Operações de rede rodam em segundo plano, uma de cada vez.
+        self.busy = "git " + args[0]
         self.log("$ git " + " ".join(args), "cmd")
+        run_cwd = cwd or self.git.cwd
 
         def worker():
-            code, out, err = self.git.run(args)
+            code, out, err = self.git.run(args, cwd=run_cwd)
             self.msg_queue.put(("out", out))
             if code == 0:
+                if err:
+                    # push/pull/clone escrevem o resumo no stderr.
+                    self.msg_queue.put(("out", err))
                 self.msg_queue.put(("ok", on_success or "Concluído."))
             else:
                 self.msg_queue.put(("err", err or "Falhou."))
-                low = (err or "").lower()
-                if perm_hint and ("403" in low or "denied" in low or "permission" in low):
-                    self.msg_queue.put(("info",
-                        "Sem permissão de escrita. Verifique o token em Configurações: "
-                        "clássico precisa do escopo 'repo'; fine-grained precisa de "
-                        "Contents = Read and write no repositório."))
-            self.msg_queue.put(("refresh", None))
+                hint = auth_hint(err) if perm_hint else None
+                if hint:
+                    self.msg_queue.put(("info", hint))
+            self.msg_queue.put(("done", (code, on_done)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -635,11 +746,13 @@ class App(tk.Tk):
                 kind, data = self.msg_queue.get_nowait()
                 if kind == "out" and data:
                     self.log(data)
-                elif kind == "ok":
-                    self.log(data, "ok")
-                elif kind == "err":
-                    self.log(data, "err")
-                elif kind == "refresh":
+                elif kind in ("ok", "err", "info"):
+                    self.log(data, kind)
+                elif kind == "done":
+                    self.busy = None
+                    code, callback = data
+                    if callback:
+                        callback(code)
                     self.refresh()
         except queue.Empty:
             pass
@@ -662,9 +775,20 @@ class App(tk.Tk):
             self.log("Commit cancelado: identidade não configurada.", "info")
             return False
         new_name, new_email = data
-        self.git.set_global("user.name", new_name)
-        self.git.set_global("user.email", new_email)
+        if not (self.git.set_global("user.name", new_name)
+                and self.git.set_global("user.email", new_email)):
+            self.log("Não foi possível salvar a identidade no Git.", "err")
+            return False
         self.log(f"Identidade configurada: {new_name} <{new_email}>", "ok")
+        return True
+
+    def _valid_url(self, url):
+        # Um "link" começando com "-" seria lido pelo Git como opção.
+        if url.startswith("-") or any(c.isspace() for c in url):
+            messagebox.showinfo("Remoto", "Link inválido. Cole o endereço do repositório, "
+                                          "por exemplo https://github.com/usuario/projeto.git")
+            self.remote_entry.focus_set()
+            return False
         return True
 
     def ensure_remote(self):
@@ -672,9 +796,11 @@ class App(tk.Tk):
             return True
         url = self.remote_var.get().strip()
         if url:
+            if not self._valid_url(url):
+                return False
             code, _, err = self.git.run(["remote", "add", "origin", url])
             if code == 0:
-                self.log("Remoto 'origin' configurado.", "ok")
+                self.log("Remoto 'origin' configurado: " + url, "ok")
                 self.refresh()
                 return True
             self.log(err or "Não foi possível configurar o remoto.", "err")
@@ -686,41 +812,71 @@ class App(tk.Tk):
         return False
 
     # Repositório
-    def pick_folder(self):
-        folder = filedialog.askdirectory(title="Escolha a pasta do projeto")
-        if not folder:
-            return
+    def open_folder(self, folder):
+        folder = os.path.normpath(folder)
         self.git.cwd = folder
+        # Se for uma subpasta de um repositório, trabalha a partir da raiz:
+        # os caminhos do "git status" são relativos a ela.
+        top = self.git.toplevel()
+        if top and os.path.normcase(top) != os.path.normcase(folder):
+            self.log(f"A pasta faz parte do repositório em {top}; usando a raiz.", "info")
+            folder = self.git.cwd = top
         self.path_var.set(folder)
+        # O campo Remoto passa a mostrar o remoto desta pasta (ou fica vazio),
+        # para não enviar por engano ao remoto da pasta anterior.
+        self.remote_var.set(self.git.remote_url() if top else "")
+        self.checked = {}
         self.log("Pasta: " + folder, "info")
         self.refresh()
 
+    def pick_folder(self):
+        if not self._not_busy():
+            return
+        folder = filedialog.askdirectory(title="Escolha a pasta do projeto")
+        if folder:
+            self.open_folder(folder)
+
     def clone_repo(self):
+        if not self._not_busy():
+            return
         url = self.remote_var.get().strip()
         if not url:
             messagebox.showinfo("Clonar", "Preencha o campo Remoto com o link do repositório.")
             self.remote_entry.focus_set()
             return
-        dest = filedialog.askdirectory(title="Onde salvar o repositório?")
-        if not dest:
+        if not self._valid_url(url):
             return
-        self.git.cwd = dest
-        self.path_var.set(dest)
-        self.run_git_async(["clone", url, "."], on_success="Repositório clonado.")
+        parent = filedialog.askdirectory(title="Em qual pasta criar o repositório clonado?")
+        if not parent:
+            return
+        name = repo_name_from_url(url) or "repositorio"
+        target = os.path.join(os.path.normpath(parent), name)
+        if os.path.isdir(target) and os.listdir(target):
+            messagebox.showinfo("Clonar", f"A pasta {target} já existe e não está vazia.\n"
+                                          "Escolha outro local.")
+            return
+        self.log(f"Clonando em {target}", "info")
+        self.run_git_async(["clone", "--", url, name], on_success="Repositório clonado.",
+                           perm_hint=True, cwd=parent,
+                           on_done=lambda code: code == 0 and self.open_folder(target))
 
     def save_remote(self):
         if not self._need_folder():
+            return
+        if not self.git.is_repo():
+            messagebox.showinfo("Remoto", "Inicialize (init) o repositório antes de salvar o remoto.")
             return
         url = self.remote_var.get().strip()
         if not url:
             messagebox.showinfo("Remoto", "Cole o link do repositório.")
             self.remote_entry.focus_set()
             return
-        code, _, _ = self.git.run(["remote", "set-url", "origin", url])
-        if code != 0:
-            self.run_git(["remote", "add", "origin", url], on_success="Remoto configurado.")
+        if not self._valid_url(url):
+            return
+        if self.git.remote_url():
+            self.run_git(["remote", "set-url", "origin", url], on_success="Remoto atualizado.")
         else:
-            self.log("Remoto atualizado.", "ok")
+            self.run_git(["remote", "add", "origin", url], on_success="Remoto configurado.")
         self.refresh()
 
     def git_init(self):
@@ -734,29 +890,44 @@ class App(tk.Tk):
     # Branch
     def switch_branch(self):
         target = self.branch_var.get()
+        if not self._need_repo():
+            self.refresh()
+            return
         if target and target != self.git.current_branch():
-            self.run_git(["checkout", target], on_success="Branch: " + target,
+            self.run_git(["checkout", target, "--"], on_success="Branch: " + target,
                          after=lambda c: self.refresh())
 
     def new_branch(self):
         if not self._need_repo():
             return
         name = ask_text(self, "Nova branch", "Nome da branch:")
+        name = (name or "").strip()
         if not name:
             return
-        self.run_git(["checkout", "-b", name.strip()],
-                     on_success="Branch criada: " + name.strip(),
+        code, _, _ = self.git.run(["check-ref-format", "--branch", name])
+        if code != 0 or name.startswith("-"):
+            messagebox.showinfo("Nova branch", f"\"{name}\" não é um nome de branch válido.\n"
+                                               "Use letras, números, - e /, sem espaços.")
+            return
+        self.run_git(["checkout", "-b", name],
+                     on_success="Branch criada: " + name,
                      after=lambda c: self.refresh())
 
     # Adicionar
     def add_checked(self):
         if not self._need_repo():
             return
-        files = [path for path, on in self.checked.items() if on]
-        if not files:
+        marked = [(code, path) for code, path in self.change_list if self.checked.get(path)]
+        if not marked:
             messagebox.showinfo("Adicionar", "Nenhum arquivo marcado.")
             return
-        self.run_git(["add", "--"] + files,
+        files = [path for code, path in marked if needs_add(code)]
+        if not files:
+            self.log("Os arquivos marcados já estão preparados para o commit.", "info")
+            return
+        # --literal-pathspecs: nomes com * ? [ ] não viram padrões e não
+        # adicionam outros arquivos por engano.
+        self.run_git(["--literal-pathspecs", "add", "--"] + files,
                      on_success=f"{len(files)} arquivo(s) adicionado(s).",
                      after=lambda c: self.refresh())
 
@@ -773,31 +944,38 @@ class App(tk.Tk):
         if not self.ensure_identity():
             return
 
-        # Nada preparado: oferece adicionar tudo antes de commitar.
-        if not self.git.has_staged():
-            if self.change_list:
-                if messagebox.askyesno(
-                        "Adicionar arquivos",
-                        "Nenhum arquivo foi adicionado ao commit.\n\n"
-                        "Deseja adicionar todas as alterações agora?"):
-                    self.run_git(["add", "."], on_success="Tudo adicionado.")
-                else:
-                    return
-            if not self.git.has_staged():
-                # Nada novo para commitar. Ainda assim, se pediram push,
-                # envia os commits que já existem e ainda não foram enviados.
-                if then_push:
-                    self.log("Nada novo para commitar; enviando commits pendentes.", "info")
-                    self.push()
-                else:
-                    self.log("Nada para commitar — o repositório já está atualizado.", "info")
-                return
-
         msg = self.msg_var.get().strip()
+        staged = self.git.has_staged()
+        if not staged and not self.change_list:
+            # Nada novo para commitar. Ainda assim, se pediram push,
+            # envia os commits que já existem e ainda não foram enviados.
+            if then_push:
+                self.log("Nada novo para commitar; enviando commits pendentes.", "info")
+                self.push()
+            else:
+                self.log("Nada para commitar — o repositório já está atualizado.", "info")
+            return
+
+        # Pede a mensagem antes de mexer no index.
         if not msg:
             messagebox.showinfo("Commit", "Escreva uma mensagem para o commit.")
             self.msg_entry.focus_set()
             return
+
+        # Nada preparado: oferece adicionar tudo antes de commitar.
+        if not staged:
+            if not messagebox.askyesno(
+                    "Adicionar arquivos",
+                    "Nenhum arquivo foi adicionado ao commit.\n\n"
+                    "Deseja adicionar todas as alterações agora?"):
+                return
+            if self.run_git(["add", "-A"], on_success="Tudo adicionado.") != 0:
+                self.refresh()
+                return
+            if not self.git.has_staged():
+                self.log("Nada para commitar.", "info")
+                self.refresh()
+                return
 
         if self.run_git(["commit", "-m", msg], on_success="Commit feito.") == 0:
             self.msg_var.set("")
@@ -811,7 +989,10 @@ class App(tk.Tk):
         if not self.ensure_remote():
             return
         branch = self.git.current_branch()
-        if branch == "(nenhuma)":
+        if branch == NO_BRANCH:
+            self.log("Nenhuma branch ativa (HEAD destacado). Escolha uma branch antes do push.", "err")
+            return
+        if not self.git.has_commits():
             self.log("Faça um commit antes do primeiro push.", "err")
             return
         self.run_git_async(["push", "-u", "origin", branch],
@@ -822,10 +1003,22 @@ class App(tk.Tk):
             return
         if not self.ensure_remote():
             return
-        self.run_git_async(["pull"], on_success="Atualizado a partir do remoto.")
+        args = ["pull"]
+        # Git 2.33+ recusa o pull quando as branches divergem e o usuário
+        # nunca escolheu merge ou rebase. Sem preferência, usa o merge clássico.
+        if not self.git.run(["config", "pull.rebase"])[1] and not self.git.run(["config", "pull.ff"])[1]:
+            args.append("--no-rebase")
+        branch = self.git.current_branch()
+        if branch != NO_BRANCH and not self.git.upstream():
+            # Sem branch de rastreio (ex.: repositório criado com init), diz de onde puxar.
+            args += ["origin", branch]
+        self.run_git_async(args, on_success="Atualizado a partir do remoto.", perm_hint=True)
 
     def show_log(self):
         if not self._need_repo():
+            return
+        if not self.git.has_commits():
+            self.log("Ainda não há commits.", "info")
             return
         self.run_git(["log", "--oneline", "--graph", "--decorate", "-15"])
 
@@ -855,11 +1048,17 @@ class App(tk.Tk):
                 return
             mode = "w" if resp else "a"
         try:
+            if mode == "a":
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    existing = fh.read()
+                content = merge_gitignore(existing, content)
+                if not content:
+                    self.log(".gitignore já tinha todas as regras escolhidas.", "info")
+                    return
+                content = ("\n" if existing.endswith("\n") or not existing else "\n\n") + content
             with open(path, mode, encoding="utf-8") as fh:
-                if mode == "a":
-                    fh.write("\n")
                 fh.write(content)
-        except Exception as exc:
+        except OSError as exc:
             self.log("Erro ao gravar .gitignore: " + str(exc), "err")
             return
         verb = "criado" if mode == "w" else "atualizado"
@@ -867,74 +1066,45 @@ class App(tk.Tk):
         self.refresh()
 
     # Lista de arquivos
-    def _bind_wheel(self):
-        self.list_canvas.bind_all("<MouseWheel>", self._on_wheel)
-        self.list_canvas.bind_all("<Button-4>", self._on_wheel)
-        self.list_canvas.bind_all("<Button-5>", self._on_wheel)
+    def _on_tree_click(self, event):
+        if self.tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return None
+        item = self.tree.identify_row(event.y)
+        if item:
+            self.tree.focus(item)
+            self.tree.selection_set(item)
+            self._toggle(item)
+        return "break"
 
-    def _unbind_wheel(self):
-        self.list_canvas.unbind_all("<MouseWheel>")
-        self.list_canvas.unbind_all("<Button-4>")
-        self.list_canvas.unbind_all("<Button-5>")
-
-    def _on_wheel(self, event):
-        if event.num == 4 or event.delta > 0:
-            self.list_canvas.yview_scroll(-1, "units")
-        elif event.num == 5 or event.delta < 0:
-            self.list_canvas.yview_scroll(1, "units")
-
-    def _check_style(self, path):
-        if self.checked.get(path, False):
-            return "\u2611", COLORS["ok"]
-        return "\u2610", COLORS["muted"]
-
-    def _refresh_check(self, path):
-        lbl = self.check_labels.get(path)
-        if lbl is not None:
-            glyph, color = self._check_style(path)
-            lbl.configure(text=glyph, fg=color)
+    def _check_glyph(self, path):
+        return "☑" if self.checked.get(path) else "☐"
 
     def _toggle(self, path):
-        self.checked[path] = not self.checked.get(path, False)
-        self._refresh_check(path)
+        if path not in self.checked:
+            return
+        self.checked[path] = not self.checked[path]
+        self.tree.set(path, "check", self._check_glyph(path))
 
     def set_all_checks(self, value):
-        for path in self.check_labels:
+        for path in self.checked:
             self.checked[path] = value
-            self._refresh_check(path)
+            self.tree.set(path, "check", self._check_glyph(path))
 
     def _render_list(self):
-        for child in self.list_inner.winfo_children():
-            child.destroy()
-        self.check_labels = {}
-
-        if not self.change_list:
-            tk.Label(self.list_inner, text="Nenhuma alteração", bg=COLORS["field"],
-                     fg=COLORS["muted"], font=FONT_UI, anchor="w").pack(fill="x", padx=12, pady=10)
+        # Só redesenha se a lista mudou; marcar/desmarcar atualiza só a célula.
+        if self._rendered == self.change_list:
             return
-
+        self._rendered = list(self.change_list)
+        self.tree.delete(*self.tree.get_children())
+        if not self.change_list:
+            self.tree.insert("", "end", iid="/vazio", values=("", "Nenhuma alteração", ""),
+                             tags=("empty",))
+            return
         for code, path in self.change_list:
             label, color = describe_status(code)
-
-            row = tk.Frame(self.list_inner, bg=COLORS["field"], cursor="hand2")
-            row.pack(fill="x")
-
-            glyph, gcolor = self._check_style(path)
-            chk = tk.Label(row, text=glyph, bg=COLORS["field"], fg=gcolor,
-                           font=("Segoe UI", 12), width=2)
-            chk.pack(side="left", padx=(10, 6), pady=2)
-            self.check_labels[path] = chk
-
-            status = tk.Label(row, text=label, bg=COLORS["field"], fg=color,
-                              font=FONT_UI, width=14, anchor="w")
-            status.pack(side="left")
-            name = tk.Label(row, text=path, bg=COLORS["field"], fg=COLORS["text"],
-                            font=FONT_UI, anchor="w")
-            name.pack(side="left", fill="x", expand=True)
-
-            # Clicar em qualquer parte da linha marca/desmarca
-            for widget in (row, chk, status, name):
-                widget.bind("<Button-1>", lambda e, p=path: self._toggle(p))
+            # O próprio caminho é o id da linha (é único na lista).
+            self.tree.insert("", "end", iid=path, values=(self._check_glyph(path), label, path),
+                             tags=(color,))
 
     # Atualização geral
     def refresh(self):
@@ -957,10 +1127,10 @@ class App(tk.Tk):
 
         branch_list = self.git.branches()
         current = self.git.current_branch()
-        if current != "(nenhuma)" and current not in branch_list:
+        if current != NO_BRANCH and current not in branch_list:
             branch_list.insert(0, current)
         self.branch_box.configure(values=branch_list)
-        self.branch_var.set("" if current == "(nenhuma)" else current)
+        self.branch_var.set("" if current == NO_BRANCH else current)
 
         url = self.git.remote_url()
         if url and not self.remote_var.get().strip():
@@ -972,7 +1142,15 @@ class App(tk.Tk):
                                   foreground=COLORS["ok"] if count == 0 else COLORS["warn"])
 
     # Guardas
+    def _not_busy(self):
+        if self.busy:
+            messagebox.showinfo("Aguarde", f"Aguarde terminar: {self.busy}.")
+            return False
+        return True
+
     def _need_folder(self):
+        if not self._not_busy():
+            return False
         if not self.git.cwd:
             messagebox.showinfo("Pasta", "Escolha uma pasta primeiro.")
             return False
@@ -985,6 +1163,17 @@ class App(tk.Tk):
             messagebox.showinfo("Repositório", "Inicialize (init) ou clone um repositório antes.")
             return False
         return True
+
+
+def merge_gitignore(existing, content):
+    # Ao acrescentar, pula as regras que o arquivo já tem. Se não sobrar
+    # nenhuma regra nova, devolve "" (nada a acrescentar).
+    have = {line.strip() for line in existing.splitlines() if line.strip()}
+    lines = [line for line in content.splitlines()
+             if not line.strip() or line.startswith("#") or line.strip() not in have]
+    if not any(line.strip() and not line.startswith("#") for line in lines):
+        return ""
+    return "\n".join(lines).strip("\n") + "\n"
 
 
 def _center(parent, dialog):
@@ -1032,6 +1221,11 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(self, text="Token fine-grained: em Repository access selecione o repositório e, em "
                              "Permissions, defina Contents como Read and write (Metadata já vem incluído).",
                   style="Muted.TLabel", wraplength=360).pack(anchor="w", pady=(2, 0), **pad)
+        if not git.has_credential_helper():
+            ttk.Label(self, text="Atenção: este Git não tem gerenciador de credenciais; o token será "
+                                 "gravado em texto puro em ~/.git-credentials.",
+                      style="Muted.TLabel", foreground=COLORS["warn"], wraplength=360).pack(
+                anchor="w", pady=(6, 0), **pad)
         ttk.Button(self, text="Abrir github.com/settings/tokens", style="Blue.TButton",
                    command=lambda: webbrowser.open("https://github.com/settings/tokens")).pack(
             anchor="w", pady=(8, 0), **pad)
