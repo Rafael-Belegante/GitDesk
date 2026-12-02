@@ -49,6 +49,29 @@ para abrir sem digitar o comando.
 4. Marque os arquivos na lista ou use **+ Tudo**.
 5. Escreva a mensagem e clique em **Commit** ou **Commit + Push**.
 
+## Bom saber
+
+- **Clonar** cria uma subpasta com o nome do repositório dentro da pasta escolhida
+  e já abre o projeto clonado.
+- Se você escolher uma subpasta de um repositório, o GitDesk passa a trabalhar a
+  partir da raiz dele.
+- Push, pull e clone rodam em segundo plano, um de cada vez; os outros botões
+  pedem para aguardar até terminar.
+- O Git nunca pede usuário e senha no terminal pelo GitDesk. Se o remoto exigir
+  login, salve o token em **Configurações** (no Windows o Git Credential Manager
+  também pode abrir a própria janela de login).
+- **Pull** num repositório criado com `init` puxa de `origin/<branch atual>`; se
+  você nunca escolheu entre merge e rebase, usa merge.
+
+## Testes
+
+```
+python -m unittest -v test_gitdesk
+```
+
+Os testes criam repositórios temporários e não alteram a configuração global
+do Git.
+
 ## Identidade e token
 
 Em **Configurações** você define o nome e o e-mail que assinam os commits e pode
